@@ -1,0 +1,2 @@
+import {onRequestPost} from './functions/api/chat.js';
+export default {async fetch(request,env){const path=new URL(request.url).pathname;if(path==='/api/chat'){if(request.method!=='POST')return Response.json({error:'Используйте POST'},{status:405,headers:{Allow:'POST','Cache-Control':'no-store'}});return onRequestPost({request,env});}if(path==='/api/health')return Response.json({version:'2.1',configured:Boolean(env.OPENAI_API_KEY&&env.JARVIS_ACCESS_CODE)},{headers:{'Cache-Control':'no-store'}});return env.ASSETS.fetch(request);}};
