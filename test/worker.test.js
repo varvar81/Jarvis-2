@@ -28,9 +28,9 @@ test('static assets reach binding; API never falls back to HTML', async () => {
 test('health is non-cacheable, reports configuration without exposing secrets', async () => {
   const response = await worker.fetch(request('/api/health'), env);
   assert.equal(response.headers.get('Cache-Control'), 'no-store');
-  assert.deepEqual(await response.json(), { version: '2.1.1', configured: true });
+  assert.deepEqual(await response.json(), { version: '2.1.2', configured: true, providers: { openai: true, claude: false } });
   assert.deepEqual(await (await worker.fetch(request('/api/health'), {})).json(),
-    { version: '2.1.1', configured: false });
+    { version: '2.1.2', configured: false, providers: { openai: false, claude: false } });
   assert.equal(await (await worker.fetch(request('/api/health', 'HEAD'), env)).text(), '');
   assert.equal((await worker.fetch(request('/api/health', 'POST'), env)).status, 405);
   assert.equal((await pagesHealth({ request: request('/api/health'), env })).status, 200);
@@ -92,4 +92,60 @@ test('upstream errors, invalid JSON and empty answers return controlled response
   assert.equal((await worker.fetch(chat(payload), env)).status, 502);
   upstream = () => { throw Error('network down'); };
   assert.equal((await worker.fetch(chat(payload), env)).status, 502);
+});
+
+test('Claude routes only to Anthropic and extracts text blocks', async t => {
+  const claudeEnv = { ...env, ANTHROPIC_API_KEY: 'test-claude-key', ANTHROPIC_MODEL: 'custom-claude' };
+  const mock = t.mock.method(globalThis, 'fetch', async (url, init) => {
+    assert.equal(url, 'https://api.anthropic.com/v1/messages');
+    assert.equal(init.headers['x-api-key'], 'test-claude-key');
+    assert.equal(init.headers['anthropic-version'], '2026-10-21');
+    assert.equal(init.headers.Authorization, undefined);
+    const body = JSON.parse(init.body);
+    assert.equal(body.model, 'custom-claude');
+    assert.equal(body.max_tokens, 1000);
+    assert.match(body.system, /JARVIS/);
+    assert.deepEqual(body.messages, messages);
+    assert.equal(body.accessCode, undefined);
+    return Response.json({ content: [{ type: 'thinking', thinking: 'private' },
+      { type: 'text', text: 'Привет' }, { type: 'text', text: 'от Claude' }] });
+  });
+  const claudePayload = { ...payload, provider: 'claude',
+    messages: [{ role: 'assistant', content: 'truncated' }, { ...messages[0], extra: 'ignored' }] };
+  const response = await worker.fetch(chat(claudePayload), claudeEnv);
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { text: 'Привет\nот Claude' });
+  assert.equal((await pagesChat({ request: chat(claudePayload), env: claudeEnv })).status, 200);
+  assert.equal(mock.mock.callCount(), 2);
+});
+
+test('missing provider key, invalid provider and wrong access code never call upstream', async t => {
+  const mock = t.mock.method(globalThis, 'fetch', async () => { throw Error('must not call'); });
+  assert.equal((await worker.fetch(chat({ ...payload, provider: 'claude' }), env)).status, 503);
+  assert.equal((await worker.fetch(chat({ ...payload, provider: 'invalid' }), env)).status, 400);
+  const claudeEnv = { JARVIS_ACCESS_CODE: env.JARVIS_ACCESS_CODE, ANTHROPIC_API_KEY: 'test' };
+  assert.equal((await worker.fetch(chat(payload), claudeEnv)).status, 503);
+  assert.equal((await worker.fetch(chat({ ...payload, provider: 'claude', accessCode: 'wrong' }), claudeEnv)).status, 401);
+  assert.deepEqual(await (await worker.fetch(request('/api/health'), claudeEnv)).json(),
+    { version: '2.1.2', configured: true, providers: { openai: false, claude: true } });
+  assert.equal(mock.mock.callCount(), 0);
+});
+
+test('Claude API errors are sanitized without falling back to GPT', async t => {
+  const claudeEnv = { ...env, ANTHROPIC_API_KEY: 'test' };
+  let upstream = () => new Response('private upstream error', { status: 429 });
+  const mock = t.mock.method(globalThis, 'fetch', async (url, init) => {
+    assert.equal(url, 'https://api.anthropic.com/v1/messages');
+    assert.equal(JSON.parse(init.body).model, 'claude-sonnet-5-5');
+    return upstream();
+  });
+  const call = () => worker.fetch(chat({ ...payload, provider: 'claude' }), claudeEnv);
+  let response = await call();
+  assert.equal(response.status, 502);
+  assert.match((await response.json()).error, /Claude.*баланс/);
+  upstream = () => Response.json({ content: [{ type: 'thinking', thinking: 'private' }] });
+  response = await call();
+  assert.equal(response.status, 502);
+  assert.match((await response.json()).error, /пустой ответ/);
+  assert.equal(mock.mock.callCount(), 2);
 });
