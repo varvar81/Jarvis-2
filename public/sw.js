@@ -1,5 +1,5 @@
-const CACHE = 'jarvis-v2.1.1';
-const ASSETS = ['/', '/style.css', '/app.js?v=2.1.1', '/icon.svg', '/manifest.webmanifest'];
+const CACHE = 'jarvis-v2.1.2';
+const ASSETS = ['/', '/style.css', '/app.js?v=2.1.2', '/icon.svg', '/manifest.webmanifest'];
 
 self.addEventListener('install', event => {
   event.waitUntil(caches.open(CACHE).then(cache => cache.addAll(ASSETS)).then(() => self.skipWaiting()));
