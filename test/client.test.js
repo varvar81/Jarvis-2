@@ -66,3 +66,22 @@ test('new chat cancels a pending request and ignores its late result', async () 
   assert.deepEqual(elements.chat.children.map(child => child.textContent),
     ['Вы: Новый запрос', 'JARVIS: Новый ответ']);
 });
+
+test('selecting Claude sends provider and preserves conversation context', async () => {
+  const requests = [];
+  const { elements, submit } = client(async (_url, init) => {
+    requests.push(JSON.parse(init.body));
+    return Response.json({ text: 'Ответ' });
+  });
+  await submit('Первый запрос');
+  elements.provider.value = 'claude';
+  await submit('Второй запрос');
+  assert.equal(requests[0].provider, 'openai');
+  assert.equal(requests[1].provider, 'claude');
+  assert.deepEqual(requests[1].messages, [
+    { role: 'user', content: 'Первый запрос' },
+    { role: 'assistant', content: 'Ответ' },
+    { role: 'user', content: 'Второй запрос' },
+  ]);
+  assert.equal(elements.provider.disabled, false);
+});
