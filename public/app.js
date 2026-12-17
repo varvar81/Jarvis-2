@@ -33,14 +33,14 @@ function speak(text, turn) {
   synth.speak(utterance);
 }
 
-function makePayload(text, accessCode) {
+function makePayload(text, accessCode, provider) {
   const messages = [...history, { role: 'user', content: text }].slice(-16);
   // Keep recent context without exceeding the server's UTF-8 byte limit.
   const encoder = new TextEncoder();
-  let body = JSON.stringify({ messages, accessCode });
+  let body = JSON.stringify({ messages, accessCode, provider });
   while (messages.length > 1 && encoder.encode(body).byteLength > 50_000) {
     messages.shift();
-    body = JSON.stringify({ messages, accessCode });
+    body = JSON.stringify({ messages, accessCode, provider });
   }
   if (encoder.encode(body).byteLength > 50_000) throw Error('Слишком длинный запрос');
   return { messages, body };
@@ -63,7 +63,7 @@ $('form').onsubmit = async event => {
   }
   let payload;
   try {
-    payload = makePayload(text, accessCode);
+    payload = makePayload(text, accessCode, $('provider').value === 'claude' ? 'claude' : 'openai');
   } catch (error) {
     status(error.message);
     return;
@@ -72,6 +72,7 @@ $('form').onsubmit = async event => {
   const controller = new AbortController();
   pending = controller;
   $('send').disabled = true;
+  $('provider').disabled = true;
   recognition?.abort();
   recognition = null;
   synth?.cancel();
@@ -120,6 +121,7 @@ $('form').onsubmit = async event => {
     if (pending === controller) {
       pending = null;
       $('send').disabled = false;
+      $('provider').disabled = false;
     }
   }
   if (answer && turn === epoch) speak(answer, turn);
@@ -143,6 +145,7 @@ $('clear').onclick = () => {
   recognition = null;
   history = [];
   $('send').disabled = false;
+  $('provider').disabled = false;
   $('prompt').value = '';
   $('chat').replaceChildren();
   synth?.cancel();

@@ -10,9 +10,19 @@ export function json(data, status = 200, headers = {}) {
   });
 }
 
-export function isConfigured(env) {
-  return Boolean(env.OPENAI_API_KEY && env.JARVIS_ACCESS_CODE);
+export function configuredProviders(env) {
+  return {
+    openai: Boolean(env.OPENAI_API_KEY && env.JARVIS_ACCESS_CODE),
+    claude: Boolean(env.ANTHROPIC_API_KEY && env.JARVIS_ACCESS_CODE),
+  };
 }
+
+export function isConfigured(env) {
+  const { openai, claude } = configuredProviders(env);
+  return openai || claude;
+}
+
+const SYSTEM_PROMPT = 'Ты JARVIS, персональный ИИ-помощник. Отвечай кратко и точно на языке пользователя. Не утверждай, что управляешь устройством или имеешь доступ к интернет-поиску без инструментов.';
 
 async function readBody(request) {
   if (Number(request.headers.get('Content-Length')) > MAX_BODY_BYTES) {
@@ -58,7 +68,7 @@ export async function handleChat(request, env) {
     return json({ error: 'Используйте POST' }, 405, { Allow: 'POST' });
   }
   if (!isConfigured(env)) {
-    return json({ error: 'Добавьте OPENAI_API_KEY и JARVIS_ACCESS_CODE в Cloudflare' }, 503);
+    return json({ error: 'Добавьте JARVIS_ACCESS_CODE и ключ OPENAI_API_KEY или ANTHROPIC_API_KEY в Cloudflare' }, 503);
   }
   let body;
   try {
@@ -73,9 +83,17 @@ export async function handleChat(request, env) {
   }
 
   // Keep the existing accessCode field compatible with already installed clients.
-  const { messages, accessCode } = body;
+  const { messages, accessCode, provider = 'openai' } = body;
   if (!await sameCode(accessCode, env.JARVIS_ACCESS_CODE)) {
     return json({ error: 'Неверный код доступа' }, 401);
+  }
+  if (provider !== 'openai' && provider !== 'claude') {
+    return json({ error: 'Неизвестная модель ИИ' }, 400);
+  }
+  if (!configuredProviders(env)[provider]) {
+    return json({ error: provider === 'claude'
+      ? 'Claude не подключён. Добавьте ANTHROPIC_API_KEY в Cloudflare.'
+      : 'GPT не подключён. Добавьте OPENAI_API_KEY в Cloudflare.' }, 503);
   }
   if (!Array.isArray(messages) || !messages.length || messages.length > MAX_MESSAGES ||
       messages.at(-1)?.role !== 'user' ||
@@ -84,45 +102,64 @@ export async function handleChat(request, env) {
     return json({ error: 'Некорректные сообщения' }, 400);
   }
 
+  const claude = provider === 'claude';
+  const name = claude ? 'Claude' : 'OpenAI';
+  const cleanMessages = messages.map(({ role, content }) => ({ role, content }));
+  // The context window can start with an assistant message after truncation.
+  // Claude conversations start with a user message.
+  if (claude && cleanMessages[0].role === 'assistant') cleanMessages.shift();
+
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 30_000);
   try {
-    const response = await fetch('https://api.openai.com/v1/chat/completions', {
+    const response = await fetch(claude
+      ? 'https://api.anthropic.com/v1/messages'
+      : 'https://api.openai.com/v1/chat/completions', {
       method: 'POST',
-      headers: {
+      headers: claude ? {
+        'x-api-key': env.ANTHROPIC_API_KEY,
+        'anthropic-version': '2026-10-21',
+        'Content-Type': 'application/json',
+      } : {
         Authorization: 'Bearer ' + env.OPENAI_API_KEY,
         'Content-Type': 'application/json',
       },
       signal: controller.signal,
-      body: JSON.stringify({
+      body: JSON.stringify(claude ? {
+        model: env.ANTHROPIC_MODEL || 'claude-sonnet-5-5',
+        system: SYSTEM_PROMPT,
+        messages: cleanMessages,
+        max_tokens: 1000,
+      } : {
         model: env.OPENAI_MODEL || 'gpt-4.1-mini',
-        messages: [
-          { role: 'system', content: 'Ты JARVIS, персональный ИИ-помощник. Отвечай кратко и точно на языке пользователя. Не утверждай, что управляешь устройством или имеешь доступ к интернет-поиску без инструментов.' },
-          ...messages.map(({ role, content }) => ({ role, content })),
-        ],
+        messages: [{ role: 'system', content: SYSTEM_PROMPT }, ...cleanMessages],
         max_completion_tokens: 1000,
       }),
     });
     if (!response.ok) {
       await response.body?.cancel().catch(() => {});
-      const error = response.status === 401
-        ? 'OpenAI: проверьте API-ключ'
-        : response.status === 429
-          ? 'OpenAI: проверьте баланс и лимиты'
-          : 'Ошибка OpenAI API (' + response.status + ')';
+      const error = response.status === 401 || response.status === 403
+        ? name + ': проверьте API-ключ и права доступа'
+        : response.status === 429 || response.status === 402
+          ? name + ': проверьте баланс и лимиты'
+          : 'Ошибка ' + name + ' API (' + response.status + ')';
       return json({ error }, 502);
     }
     const data = await response.json();
     const answer = data.choices?.[0]?.message;
-    const text = answer?.content || answer?.refusal;
+    const text = claude
+      ? (Array.isArray(data.content) ? data.content
+        .filter(block => block?.type === 'text' && typeof block.text === 'string')
+        .map(block => block.text).join('\n') : '')
+      : answer?.content || answer?.refusal;
     if (typeof text !== 'string' || !text.trim()) {
-      return json({ error: 'OpenAI вернул пустой ответ. Повторите запрос.' }, 502);
+      return json({ error: name + ' вернул пустой ответ. Повторите запрос.' }, 502);
     }
     return json({ text });
   } catch {
     return controller.signal.aborted
-      ? json({ error: 'OpenAI не ответил вовремя. Повторите запрос.' }, 504)
-      : json({ error: 'Не удалось связаться с OpenAI' }, 502);
+      ? json({ error: name + ' не ответил вовремя. Повторите запрос.' }, 504)
+      : json({ error: 'Не удалось связаться с ' + name }, 502);
   } finally {
     clearTimeout(timeout);
   }
